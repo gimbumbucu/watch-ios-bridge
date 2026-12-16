@@ -37,6 +37,15 @@ Version: `1.0`
 | Control Point | `69D1D8F3-45E1-49A8-9821-9BBDFDAAD9D9` | Watch -> iOS | Write |
 | Data Source | `22EAC6E9-24D6-4BB5-BE44-B36ACE7C7BFB` | iOS -> Watch | Notify |
 
+### 2.3 Apple Media Service (AMS)
+
+| Entity | UUID | Direction | Properties |
+| --- | --- | --- | --- |
+| AMS Service | `89D3502B-0F36-433A-8EF4-C502AD55F8DC` | - | Primary Service (iOS System) |
+| Remote Command | `9B3C81D8-57B1-4A8A-B8DF-0E56F7CA51C2` | Watch -> iOS | Write, Notify |
+| Entity Update | `2F7CABCE-808D-411F-9A0C-BB92BA96C102` | Bidirectional | Write, Notify |
+| Entity Attribute | `C6B2F38C-23AB-46D8-A6AB-A3A870BBD5D7` | Bidirectional | Read, Write |
+
 ---
 
 ## 3. Framing & Chunking

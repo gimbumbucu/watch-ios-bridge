@@ -23,6 +23,7 @@ import com.watchiosbridge.watch.data.BridgeRepository
 import com.watchiosbridge.watch.data.ConnectionStatus
 import com.watchiosbridge.watch.protocol.BridgePacket
 import com.watchiosbridge.watch.protocol.PacketType
+import com.watchiosbridge.watch.ui.MainActivity
 import org.json.JSONObject
 
 class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClientManager.Listener {
@@ -42,6 +43,7 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopVibration()
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -57,10 +59,31 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
                 sendFindDevice(true)
                 return START_STICKY
             }
+            ACTION_ANSWER_CALL -> {
+                val uid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1L)
+                if (uid >= 0L) {
+                    handleCallAction(uid, accept = true)
+                }
+                return START_STICKY
+            }
+            ACTION_DECLINE_CALL -> {
+                val uid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1L)
+                if (uid >= 0L) {
+                    handleCallAction(uid, accept = false)
+                }
+                return START_STICKY
+            }
             ACTION_DISMISS_NOTIFICATION -> {
                 val uid = intent.getLongExtra(EXTRA_NOTIFICATION_UID, -1L)
                 if (uid >= 0L) {
                     dismissAncsNotification(uid)
+                }
+                return START_STICKY
+            }
+            ACTION_MEDIA_COMMAND -> {
+                val cmd = intent.getByteExtra(EXTRA_MEDIA_COMMAND, -1)
+                if (cmd >= 0) {
+                    sendMediaCommand(cmd)
                 }
                 return START_STICKY
             }
@@ -74,6 +97,7 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
 
     override fun onDestroy() {
         instance = null
+        stopVibration()
         ancsClient.disconnect()
         gattServer.stop()
         BridgeRepository.updateConnection(ConnectionStatus.STOPPED, null)
@@ -101,6 +125,7 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
     }
 
     override fun onDeviceDisconnected(device: BluetoothDevice) {
+        stopVibration()
         ancsClient.disconnect()
         BridgeRepository.updateConnection(ConnectionStatus.ADVERTISING, null)
         BridgeRepository.appendLog("Disconnected: ${device.address}")
@@ -143,6 +168,7 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
                     hasNegativeAction = true
                 )
                 BridgeRepository.upsertNotification(item)
+                vibrateNotification()
                 postMirrorNotification(item)
             }
         }
@@ -153,20 +179,98 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
         BridgeRepository.appendLog("ANCS subscribed")
     }
 
+    override fun onAmsReady() {
+        BridgeRepository.updateAmsSubscribed(true)
+        BridgeRepository.appendLog("AMS media ready")
+    }
+
     override fun onAncsDisconnected() {
+        stopVibration()
         BridgeRepository.updateAncsSubscribed(false)
+        BridgeRepository.updateAmsSubscribed(false)
+        BridgeRepository.setIncomingCall(null)
         BridgeRepository.appendLog("ANCS disconnected")
     }
 
+    override fun onIncomingCallStarted(call: AncsNotification) {
+        BridgeRepository.setIncomingCall(call)
+        BridgeRepository.appendLog("Incoming call")
+        startRingVibration()
+        bringActivityToFront()
+    }
+
     override fun onNotificationReceived(notification: AncsNotification) {
+        if (notification.isIncomingCall && !notification.isPreExisting) {
+            BridgeRepository.setIncomingCall(notification)
+            BridgeRepository.appendLog("Call: ${notification.title}")
+            postCallNotification(notification)
+            bringActivityToFront()
+            return
+        }
+
         BridgeRepository.upsertNotification(notification)
         BridgeRepository.appendLog("ANCS: ${notification.title}")
-        postMirrorNotification(notification)
+        if (!notification.isPreExisting && !notification.isSilent) {
+            vibrateNotification()
+        }
+        if (!notification.isPreExisting) {
+            postMirrorNotification(notification)
+        }
     }
 
     override fun onNotificationRemoved(uid: Long) {
+        val wasActiveCall = BridgeRepository.uiState.value.activeIncomingCall?.uid == uid
+        if (wasActiveCall) {
+            stopVibration()
+        }
         BridgeRepository.removeNotification(uid)
         notificationManager.cancel(uid.toInt())
+    }
+
+    override fun onMediaEntityUpdated(entityId: Int, attributeId: Int, value: String) {
+        BridgeRepository.updateMediaInfo { current ->
+            when (entityId) {
+                AncsClientManager.AMS_ENTITY_PLAYER.toInt() -> when (attributeId) {
+                    AncsClientManager.AMS_PLAYER_ATTR_NAME.toInt() -> current.copy(playerName = value)
+                    AncsClientManager.AMS_PLAYER_ATTR_PLAYBACK_INFO.toInt() -> {
+                        val parts = value.split(",")
+                        val playing = parts.firstOrNull()?.trim() == "1"
+                        current.copy(isPlaying = playing)
+                    }
+                    AncsClientManager.AMS_PLAYER_ATTR_VOLUME.toInt() -> {
+                        current.copy(volume = value.toFloatOrNull() ?: current.volume)
+                    }
+                    else -> current
+                }
+                AncsClientManager.AMS_ENTITY_TRACK.toInt() -> when (attributeId) {
+                    AncsClientManager.AMS_TRACK_ATTR_ARTIST.toInt() -> current.copy(artist = value)
+                    AncsClientManager.AMS_TRACK_ATTR_TITLE.toInt() -> current.copy(trackTitle = value)
+                    else -> current
+                }
+                else -> current
+            }
+        }
+    }
+
+    private fun handleCallAction(uid: Long, accept: Boolean) {
+        stopVibration()
+        ancsClient.performNotificationAction(uid, positive = accept)
+        val packet = BridgePacket(
+            type = PacketType.NOTIFICATION_ACTION,
+            payload = JSONObject()
+                .put("uid", uid)
+                .put("action", if (accept) "positive" else "negative")
+        )
+        gattServer.sendPacket(packet)
+        BridgeRepository.clearIncomingCallIfMatches(uid)
+        notificationManager.cancel(uid.toInt())
+        BridgeRepository.appendLog(if (accept) "Call accepted" else "Call declined")
+    }
+
+    private fun sendMediaCommand(commandId: Byte) {
+        if (ancsClient.sendMediaCommand(commandId)) {
+            BridgeRepository.appendLog("AMS cmd: $commandId")
+        }
     }
 
     private fun sendPing() {
@@ -219,6 +323,13 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
         notificationManager.cancel(uid.toInt())
     }
 
+    private fun bringActivityToFront() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        runCatching { startActivity(intent) }
+    }
+
     private fun startAsForeground() {
         val notification = NotificationCompat.Builder(this, CHANNEL_SERVICE_ID)
             .setContentTitle("Watch iOS Bridge")
@@ -238,10 +349,32 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
         }
     }
 
+    private fun postCallNotification(item: AncsNotification) {
+        val caller = item.title.ifBlank { item.subtitle.ifBlank { "Incoming Call" } }
+        val notification = NotificationCompat.Builder(this, CHANNEL_CALL_ID)
+            .setContentTitle(caller)
+            .setContentText(item.message.ifBlank { "iPhone Incoming Call" })
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setOngoing(true)
+            .build()
+        notificationManager.notify(item.uid.toInt(), notification)
+    }
+
     private fun postMirrorNotification(item: AncsNotification) {
-        val contentTitle = item.title.ifBlank { item.appId.ifBlank { "iPhone Notification" } }
+        val appLabel = resolveAppName(item.appId)
+        val titleText = if (item.title.isNotBlank()) {
+            if (appLabel.isNotBlank() && !item.title.equals(appLabel, ignoreCase = true)) {
+                "$appLabel · ${item.title}"
+            } else {
+                item.title
+            }
+        } else {
+            appLabel.ifBlank { "iPhone" }
+        }
         val notification = NotificationCompat.Builder(this, CHANNEL_ANCS_ID)
-            .setContentTitle(contentTitle)
+            .setContentTitle(titleText)
             .setContentText(item.message)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setCategory(Notification.CATEGORY_MESSAGE)
@@ -250,16 +383,33 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
         notificationManager.notify(item.uid.toInt(), notification)
     }
 
-    private fun vibrateAlert() {
-        val effect = VibrationEffect.createWaveform(longArrayOf(0, 300, 150, 300), -1)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+    private fun getVibrator(): Vibrator {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val manager = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
-            manager.defaultVibrator.vibrate(effect)
+            manager.defaultVibrator
         } else {
             @Suppress("DEPRECATION")
-            val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-            vibrator.vibrate(effect)
+            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
         }
+    }
+
+    private fun startRingVibration() {
+        val effect = VibrationEffect.createWaveform(longArrayOf(0, 600, 400), 0)
+        getVibrator().vibrate(effect)
+    }
+
+    private fun vibrateNotification() {
+        val effect = VibrationEffect.createOneShot(180, VibrationEffect.DEFAULT_AMPLITUDE)
+        getVibrator().vibrate(effect)
+    }
+
+    private fun vibrateAlert() {
+        val effect = VibrationEffect.createWaveform(longArrayOf(0, 300, 150, 300), -1)
+        getVibrator().vibrate(effect)
+    }
+
+    private fun stopVibration() {
+        runCatching { getVibrator().cancel() }
     }
 
     private fun createNotificationChannels() {
@@ -273,8 +423,14 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
             "iPhone Notifications",
             NotificationManager.IMPORTANCE_HIGH
         )
+        val callChannel = NotificationChannel(
+            CHANNEL_CALL_ID,
+            "iPhone Incoming Calls",
+            NotificationManager.IMPORTANCE_HIGH
+        )
         notificationManager.createNotificationChannel(serviceChannel)
         notificationManager.createNotificationChannel(ancsChannel)
+        notificationManager.createNotificationChannel(callChannel)
     }
 
     companion object {
@@ -283,15 +439,38 @@ class BridgeForegroundService : Service(), BridgeGattServer.Listener, AncsClient
         const val ACTION_SEND_PING = "com.watchiosbridge.watch.action.SEND_PING"
         const val ACTION_SYNC_STATUS = "com.watchiosbridge.watch.action.SYNC_STATUS"
         const val ACTION_FIND_PHONE = "com.watchiosbridge.watch.action.FIND_PHONE"
+        const val ACTION_ANSWER_CALL = "com.watchiosbridge.watch.action.ANSWER_CALL"
+        const val ACTION_DECLINE_CALL = "com.watchiosbridge.watch.action.DECLINE_CALL"
         const val ACTION_DISMISS_NOTIFICATION = "com.watchiosbridge.watch.action.DISMISS_NOTIFICATION"
+        const val ACTION_MEDIA_COMMAND = "com.watchiosbridge.watch.action.MEDIA_COMMAND"
+
         const val EXTRA_NOTIFICATION_UID = "extra_notification_uid"
+        const val EXTRA_MEDIA_COMMAND = "extra_media_command"
 
         private const val CHANNEL_SERVICE_ID = "bridge_service_channel"
         private const val CHANNEL_ANCS_ID = "ancs_notification_channel"
+        private const val CHANNEL_CALL_ID = "ancs_call_channel"
         private const val FOREGROUND_NOTIFICATION_ID = 1001
 
         @Volatile
         var instance: BridgeForegroundService? = null
             private set
+
+        fun resolveAppName(appId: String): String {
+            return when (appId) {
+                "com.iwilab.KakaoTalk" -> "카카오톡"
+                "com.apple.MobileSMS" -> "메시지"
+                "com.apple.mobilephone" -> "전화"
+                "com.apple.mobilemail" -> "Mail"
+                "com.burbn.instagram" -> "Instagram"
+                "com.google.ios.youtube" -> "YouTube"
+                "com.nhn.NaverSearch" -> "네이버"
+                "com.toyopagroup.picaboo" -> "Snapchat"
+                "com.atebits.Tweetie2" -> "X"
+                "com.hammerandchisel.discord" -> "Discord"
+                "ph.telegra.Telegraph" -> "Telegram"
+                else -> appId.substringAfterLast('.')
+            }
+        }
     }
 }
