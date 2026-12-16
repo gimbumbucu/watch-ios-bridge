@@ -1,0 +1,10 @@
+.DS_Store
+.idea/
+.vscode/
+.gradle/
+local.properties
+watch-app/build/
+watch-app/app/build/
+ios-app/build/
+ios-app/Info.plist
+ios-app/*.xcodeproj/
